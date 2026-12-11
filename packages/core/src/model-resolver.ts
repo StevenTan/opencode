@@ -22,6 +22,7 @@ import { Capabilities, Compatibility, ID, Info, Model, Ref, VariantID } from "./
 import type { RuntimeInfo } from "./model.js"
 import { Npm } from "@opencode/util/npm"
 import { Provider } from "./provider.js"
+import { ModelAuthRecovery } from "./model-auth-recovery.js"
 
 export class VariantUnavailableError extends Schema.TaggedError<VariantUnavailableError>()(
   "SessionRunnerModel.VariantUnavailableError",
@@ -491,10 +492,10 @@ export const layer = Layer.effect(
         ...selectedVariant,
         settings: Provider.mergeOverlay(provider?.settings, Provider.modelSettings(selectedVariant.settings)),
       }
-      return { provider, credential, runtimeInfo }
+      return { provider, connection, credential, runtimeInfo }
     })
     const load = Effect.fn("ModelResolver.resolveModel")(function* (selected: Info, variant?: VariantID) {
-      const { provider, credential, runtimeInfo } = yield* prepare(selected, variant)
+      const { provider, connection, credential, runtimeInfo } = yield* prepare(selected, variant)
       const model = yield* fromCatalogModel(runtimeInfo, credential, dependencies)
       const runtime =
         provider?.activation === "enabled" &&
@@ -504,7 +505,14 @@ export const layer = Layer.effect(
           ? LanguageModel.update(model, { route: model.route.with({ auth: Auth.none }) })
           : model
       return {
-        model: runtime,
+        model:
+          connection?.type === "credential" &&
+          credential?.type === "oauth" &&
+          (provider?.integrationID ?? selected.providerID) === "openai"
+            ? ModelAuthRecovery.apply(runtime, (forceRefresh) =>
+                integrations.connection.resolve(connection, { forceRefresh }),
+              )
+            : runtime,
         ref: Ref.make({
           id: selected.id,
           providerID: selected.providerID,

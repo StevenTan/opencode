@@ -180,9 +180,10 @@ export interface Interface extends State.Transformable<Editor> {
   readonly connection: {
     /** Returns the active connection for one integration. */
     readonly active: (id: ID) => Effect.Effect<IntegrationConnection.Info | undefined>
-    /** Resolves a connection into credential material or an external credential-source reference. */
+    /** Resolves credential material; forceRefresh renews OAuth credentials after a provider rejects them. */
     readonly resolve: (
       connection: IntegrationConnection.Info,
+      options?: { readonly forceRefresh?: boolean },
     ) => Effect.Effect<Credential.Value | undefined, AuthorizationError>
     /** Runs a key method and stores the resulting credential. */
     readonly key: (input: {
@@ -696,7 +697,7 @@ const layer = Layer.effect(
           const entry = state.get().integrations.get(id)
           return resolveConnections(entry, yield* credentials.list(id))[0]
         }),
-        resolve: Effect.fn("Integration.connection.resolve")(function* (connection) {
+        resolve: Effect.fn("Integration.connection.resolve")(function* (connection, options) {
           if (connection.type === "env") {
             const key = process.env[connection.name]
             return key ? Credential.Key.make({ type: "key", key }) : undefined
@@ -708,9 +709,17 @@ const layer = Layer.effect(
             .get()
             .integrations.get(credential.integrationID)
             ?.implementations.get(credential.value.methodID)?.refresh
-          if (!refresh || !Credential.expiring(credential.value, yield* Clock.currentTimeMillis))
+          if (
+            !refresh ||
+            (!options?.forceRefresh && !Credential.expiring(credential.value, yield* Clock.currentTimeMillis))
+          )
             return credential.value
-          return yield* authorize(credentials.refresh(credential.id, { stale: Credential.expiring, refresh }))
+          return yield* authorize(
+            credentials.refresh(credential.id, {
+              stale: options?.forceRefresh ? () => true : Credential.expiring,
+              refresh,
+            }),
+          )
         }),
         key: Effect.fn("Integration.connection.key")(function* (input) {
           const method = state
