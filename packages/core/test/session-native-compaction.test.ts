@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { LLMClient, LanguageModel, Message, ToolDefinition } from "@opencode/ai/effect"
 import { OpenAI } from "@opencode/ai/providers"
 import { Agent } from "@opencode/core/agent"
+import { Money } from "@opencode/schema/money"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -324,6 +325,84 @@ it.live(
     }),
   15000,
 )
+
+for (const endpoint of [false, true]) {
+  it.live(`OpenChamber replaces the retained users once per ${endpoint ? "endpoint" : "trigger"} checkpoint`, () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup({ endpoint })
+      const requests: unknown[] = []
+      const url = process.env.OPENCHAMBER_AGENT_TOOL_URL
+      const token = process.env.OPENCHAMBER_AGENT_TOOL_TOKEN
+      const server = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          Bun.serve({
+            hostname: "127.0.0.1",
+            port: 0,
+            async fetch(request) {
+              if (
+                request.headers.get("authorization") !== "Bearer fixture" ||
+                new URL(request.url).pathname !== "/compaction-history"
+              )
+                return new Response(null, { status: 401 })
+              requests.push(await request.json())
+              return Response.json({ text: `<recent-context>history ${requests.length}</recent-context>` })
+            },
+          }),
+        ),
+        (server) =>
+          Effect.sync(() => {
+            server.stop(true)
+            if (url === undefined) delete process.env.OPENCHAMBER_AGENT_TOOL_URL
+            else process.env.OPENCHAMBER_AGENT_TOOL_URL = url
+            if (token === undefined) delete process.env.OPENCHAMBER_AGENT_TOOL_TOKEN
+            else process.env.OPENCHAMBER_AGENT_TOOL_TOKEN = token
+          }),
+      )
+      process.env.OPENCHAMBER_AGENT_TOOL_URL = server.url.origin
+      process.env.OPENCHAMBER_AGENT_TOOL_TOKEN = "fixture"
+      yield* fixture.prompt("First real user request")
+      expect(yield* fixture.compact).toEqual({ status: "completed" })
+      const first = decode(yield* fixture.checkpoint)
+      expect(first.map((m) => m.role)).toEqual(["user", "assistant"])
+      expect(first[0]?.content).toEqual([Message.text("<recent-context>history 1</recent-context>")])
+      expect(JSON.stringify(first[1])).toContain("encrypted_1")
+      expect(JSON.stringify(fixture.bodies[0])).not.toContain("history 1")
+      yield* fixture.prompt("Second real user request")
+      const bus = yield* Bus.Service
+      const sessionID = fixture.sessionID
+      const assistantMessageID = SessionMessage.ID.create()
+      yield* bus.publish(SessionEvent.Step.Started, {
+        sessionID,
+        assistantMessageID,
+        agent: Agent.defaultID,
+        model: fixture.model.ref,
+        started: 0,
+      })
+      yield* bus.publish(SessionEvent.Step.Ended, {
+        sessionID,
+        assistantMessageID,
+        finish: "stop",
+        cost: Money.USD.zero,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+      yield* fixture.prompt("Unanswered question")
+      expect(yield* fixture.overflow).toEqual({ status: "completed" })
+      const second = decode(yield* fixture.checkpoint)
+      expect(requests).toEqual(
+        [1, 2].map((userCount) => ({ sessionID: fixture.sessionID, through: expect.any(String), userCount })),
+      )
+      expect(JSON.stringify(fixture.bodies[1])).toContain("history 1")
+      expect(JSON.stringify(fixture.bodies[1])).toContain("encrypted_1")
+      expect(JSON.stringify(fixture.bodies[1])).toContain("Second real user request")
+      expect(requests[1]).toMatchObject({ through: assistantMessageID })
+      expect(JSON.stringify(fixture.bodies[1])).not.toContain("Unanswered question")
+      expect(second.map((m) => m.role)).toEqual(["user", "assistant", "user"])
+      expect(second[2]?.content).toEqual([Message.text("Unanswered question")])
+      expect(second[0]?.content).toEqual([Message.text("<recent-context>history 2</recent-context>")])
+      expect(JSON.stringify(second[1])).toContain("encrypted_2")
+    }),
+  )
+}
 
 it.live("manual and automatic endpoint compaction keep the provider replacement unchanged", () =>
   Effect.gen(function* () {

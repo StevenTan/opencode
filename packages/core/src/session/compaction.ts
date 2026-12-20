@@ -18,7 +18,8 @@ import type { StreamOptions } from "@opencode/ai/route"
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
+import { and, count, eq, lte } from "drizzle-orm"
+import { Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Schema, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
@@ -35,6 +36,7 @@ import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import { SessionRecentText } from "./recent-text.js"
+import { SessionMessageTable } from "./sql.js"
 import { contentFilterError, toSessionError } from "./to-session-error.js"
 import { SessionUsage } from "./usage.js"
 
@@ -540,6 +542,46 @@ export const layer = Layer.effect(
       return { ...result, metadata: { keepID, ...result.metadata } }
     })
 
+    const openChamberHistory = Effect.fnUntraced(function* (
+      context: SessionContext.Loaded,
+      messages: ReadonlyArray<SessionMessage.Info>,
+      url: string,
+      token: string,
+    ) {
+      const through = messages.findLast(
+        (m) => m.type === "user" || m.type === "assistant" || m.type === "synthetic",
+      )?.id
+      if (!through) return
+      const sessionID = context.session.id
+      const table = SessionMessageTable
+      const boundary = db.select({ seq: table.seq }).from(table).where(eq(table.id, through))
+      const row = yield* db
+        .select({ users: count() })
+        .from(table)
+        .where(and(eq(table.session_id, sessionID), eq(table.type, "user"), lte(table.seq, boundary)))
+        .get()
+        .pipe(Effect.orDie)
+      return yield* Effect.tryPromise({
+        try: async (signal) => {
+          const response = await fetch(url + "/compaction-history", {
+            method: "POST",
+            headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+            body: JSON.stringify({ sessionID, through, userCount: row?.users }),
+            signal,
+          })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
+          const result = Schema.decodeUnknownSync(Schema.Struct({ text: Schema.String }))(await response.json())
+          return result.text ? Message.user(result.text) : undefined
+        },
+        catch: (cause): Failure => ({
+          error: {
+            type: "compaction.unavailable",
+            message: `Could not read OpenChamber compaction history: ${String(cause)}`,
+          },
+        }),
+      })
+    })
+
     /**
      *   endpoint:  [window]                      →  [U U][item]    the provider picks which messages to keep
      *   trigger:   [window][compaction_trigger]  →  [item]
@@ -561,30 +603,53 @@ export const layer = Layer.effect(
       if (!context.messages.some(SessionRecentText.messageToText)) return yield* Effect.fail(NOTHING_TO_COMPACT)
       const unsupported = (message: string) =>
         Effect.fail<Failure>({ error: { type: "provider.unsupported-operation", message } })
-      const prepared = yield* prepare(context, context.messages, budget, "session")
+      const url = process.env.OPENCHAMBER_AGENT_TOOL_URL
+      const token = process.env.OPENCHAMBER_AGENT_TOOL_TOKEN
+      const managed = context.model.ref.providerID === "openai" && url && token
+      // Auto-compaction can run after delivery but before the next model call. Keep unanswered
+      // input (including its original media) after the checkpoint, outside historical text.
+      const last =
+        managed && trigger.reason !== "manual" ? context.messages.findLastIndex((m) => m.type === "assistant") : -1
+      const split = last >= 0 ? last + 1 : context.messages.length
+      const covered = context.messages.slice(0, split)
+      const pending = toLLMMessages(context.messages.slice(split), context.model.ref)
+      const prepared = yield* prepare(context, covered, budget, "session")
+      // The managed window replaces retained user copies. Keep it outside the request and its retry loop.
+      const recent =
+        managed && !prepared.event.result ? yield* openChamberHistory(context, covered, url, token) : undefined
 
       const toResult = (window: ReadonlyArray<Message>, usage: Usage | undefined) =>
         spend(context.session.id, usage && SessionUsage.record(usage, context.model.cost)).pipe(
           Effect.as<Result>({
             text: "",
             // Plain JSON, not the schema encoder: provider metadata can hold undefined entries, which it rejects.
-            native: { messages: JSON.parse(JSON.stringify(window)) },
+            native: { messages: JSON.parse(JSON.stringify([...window, ...pending])) },
           }),
         )
 
       const send = (request: LLMRequest) => {
         if (ai.canCompact(request, { mechanism: "trigger" })) {
           return Effect.gen(function* () {
-            const history = yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie)
-            const retained = recentUserMessages(history, context.model, keep)
+            const retained = recent
+              ? [recent]
+              : recentUserMessages(
+                  yield* SessionHistory.load(db, context.session.id, "local").pipe(Effect.orDie),
+                  context.model,
+                  keep,
+                )
             const response = yield* llm.compact(request, { ...prepared.options, mechanism: "trigger" })
             return yield* toResult([...retained, Message.assistant(response.checkpoint)], response.usage)
           })
         }
         if (ai.canCompact(request)) {
-          return llm
-            .compact(request, { mechanism: "endpoint", http: prepared.options.http })
-            .pipe(Effect.flatMap((response) => toResult(response.replacement, response.usage)))
+          return llm.compact(request, { mechanism: "endpoint", http: prepared.options.http }).pipe(
+            Effect.flatMap((response) => {
+              const window = recent
+                ? [recent, ...response.replacement.filter((m) => m.role !== "user")]
+                : response.replacement
+              return toResult(window, response.usage)
+            }),
+          )
         }
         return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.route.id}`)
       }
