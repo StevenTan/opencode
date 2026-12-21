@@ -192,6 +192,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly item: Item & { readonly type: Type }
+    readonly passive?: boolean
   }) {
     const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
     if (existing !== undefined) return existing
@@ -200,6 +201,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
         inboxID: request.id,
         sessionID: request.sessionID,
         item: request.item,
+        passive: request.passive,
       })
       .pipe(
         Effect.map((event) =>
@@ -303,6 +305,7 @@ export const projectAdmitted = Effect.fn("SessionInbox.projectAdmitted")(functio
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly item: Item
+    readonly passive?: boolean
     readonly timeCreated: number
   },
 ) {
@@ -317,7 +320,7 @@ export const projectAdmitted = Effect.fn("SessionInbox.projectAdmitted")(functio
     request.item.type === "user"
       ? encodeStoredUser(yield* SessionBlob.externalizePayload(db, request.item.payload))
       : request.item.type === "synthetic"
-        ? encodeSynthetic(request.item.payload)
+        ? { ...encodeSynthetic(request.item.payload), passive: request.passive }
         : request.item.type === "compaction"
           ? encodeCompaction(request.item.payload)
           : encodeMove(request.item.payload)
@@ -471,12 +474,10 @@ export const nextPromotable = Effect.fn("SessionInbox.nextPromotable")(function*
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   promotable: Promotable,
+  requireWake = false,
 ) {
-  const steer = (yield* pendingSteers(db, sessionID))[0]
-  if (steer) return promotion(steer)
-  if (promotable !== "input") return undefined
-  const queued = yield* firstQueued(db, sessionID)
-  return queued ? promotion(queued) : undefined
+  const batch = yield* nextBatch(db, sessionID, promotable, requireWake)
+  return batch && promotion(batch.trigger)
 })
 
 /** What a boundary decides on: prompts are promoted by id, so only a move's payload is read. */
@@ -569,26 +570,67 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
   scope: Promotable,
+  requireWake = false,
 ) {
   return yield* serialized(
     sessionID,
     Effect.gen(function* () {
-      const steers = yield* pendingSteers(db, sessionID)
-      if (steers.length > 0 || scope === "steer") {
-        if (steers.length > 0 && isControl(steers[0])) return undefined
-        return yield* publish(db, bus, sessionID, beforeControl(steers))
-      }
-
-      const queued = yield* firstQueued(db, sessionID)
-      if (!queued) return 0
-      if (isControl(queued)) return undefined
-      const promoted = yield* publish(db, bus, sessionID, [queued])
+      const batch = yield* nextBatch(db, sessionID, scope, requireWake)
+      if (!batch) return 0
+      if (isControl(batch.trigger)) return undefined
+      const promoted = yield* publish(db, bus, sessionID, batch.rows)
+      if (batch.trigger.delivery === "steer") return promoted
       return promoted + (yield* publish(db, bus, sessionID, beforeControl(yield* pendingSteers(db, sessionID))))
     }),
   )
 })
 
 const isControl = (row: typeof SessionInboxTable.$inferSelect) => row.type === "compaction" || row.type === "move"
+
+const passive = (row: typeof SessionInboxTable.$inferSelect) =>
+  row.type === "synthetic" &&
+  // Older forks queued their notice before the inbox persisted the resume flag.
+  (("passive" in row.payload && row.payload.passive === true) || row.id === `msg_fork_notice_${row.session_id}`)
+
+// An idle control operation can run ahead of context meant for the next prompt.
+// Peek and delivery must agree on which input starts a turn and what accompanies it.
+const nextBatch = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  scope: Promotable,
+  requireWake: boolean,
+) {
+  const steers = yield* pendingSteers(db, sessionID)
+  const first = steers[0]
+  if (first && isControl(first)) return { trigger: first, rows: [] }
+  const leading = beforeControl(steers)
+  const steer = leading.find((row) => !passive(row))
+  if (scope === "steer" || leading.length !== steers.length) {
+    const trigger = steer ?? (requireWake ? steers[leading.length] : first)
+    return trigger && { trigger, rows: leading }
+  }
+  const queued = yield* firstQueued(db, sessionID)
+  if (!queued || (steer && steer.enqueued_seq < queued.enqueued_seq)) {
+    const trigger = steer ?? (requireWake ? undefined : first)
+    return trigger && { trigger, rows: steers }
+  }
+  if (!passive(queued)) return steer ? { trigger: steer, rows: steers } : { trigger: queued, rows: [...steers, queued] }
+
+  // Only earlier context belongs to the prompt. Stop at the first queued task or control.
+  const rows = [...steers]
+  for (const row of yield* listRows(db, sessionID)) {
+    if (steer && row.enqueued_seq >= steer.enqueued_seq) break
+    if (row.delivery !== "queue") continue
+    if (!passive(row)) {
+      if (steer) break
+      rows.push(row)
+      return { trigger: row, rows: rows.sort((a, b) => a.enqueued_seq - b.enqueued_seq) }
+    }
+    rows.push(row)
+  }
+  if (steer) return { trigger: steer, rows: rows.sort((a, b) => a.enqueued_seq - b.enqueued_seq) }
+  if (!requireWake) return first ? { trigger: first, rows: steers } : { trigger: queued, rows: [queued] }
+})
 
 const beforeControl = (rows: Array<typeof SessionInboxTable.$inferSelect>) => {
   const control = rows.findIndex(isControl)

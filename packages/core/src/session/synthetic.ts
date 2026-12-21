@@ -31,6 +31,7 @@ export const make = (
       .admit({
         id,
         sessionID,
+        passive: input.resume === false || undefined,
         item: {
           type: "synthetic",
           delivery: input.delivery ?? "steer",

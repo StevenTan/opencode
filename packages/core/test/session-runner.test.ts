@@ -2818,6 +2818,76 @@ describe("SessionRunnerLLM", () => {
     ).toHaveLength(1)
   })
 
+  for (const delivery of ["steer", "queue"] as const) {
+    scenario(`manual compaction leaves passive notices for the next ${delivery} prompt`, function* (s) {
+      yield* s.llm.push(
+        TestLLM.text("Earlier answer", "answer"),
+        TestLLM.text("## Objective\n- Earlier work", "summary"),
+        TestLLM.text("Next answer", "next"),
+      )
+      yield* s.runPrompt("Earlier question")
+      // A fork created before the resume flag was stored has just its stable notice ID.
+      const id = SessionMessage.ID.make(`msg_fork_notice_${sessionID}`)
+      yield* s.sessionInbox.admit({
+        id,
+        sessionID,
+        item: { type: "synthetic", delivery: "steer", payload: { text: "Fork context" } },
+      })
+      const info = yield* s.session.synthetic({
+        sessionID,
+        text: "Additional context",
+        resume: false,
+        delivery: "queue",
+      })
+      const compact = yield* s.session.compact({ sessionID })
+      yield* s.session.wait(sessionID)
+      expect((yield* s.messages).find((message) => message.id === compact.id)).toMatchObject({ status: "completed" })
+      expect(s.requests).toHaveLength(2)
+      expect((yield* s.inbox).map((item) => item.id)).toEqual([id, info.id])
+      yield* s.session.prompt({ sessionID, text: "Next question", delivery })
+      yield* s.session.wait(sessionID)
+      expect(s.requests).toHaveLength(3)
+      expect(userTexts(s.requests[2]).slice(-3)).toEqual(["Fork context", "Additional context", "Next question"])
+      expect(yield* s.inbox).toEqual([])
+    })
+  }
+
+  scenario("a prompt arriving during manual compaction runs once with the pending context", function* (s) {
+    yield* s.llm.push(
+      TestLLM.text("Earlier answer", "answer"),
+      TestLLM.text("## Objective\n- Earlier work", "summary"),
+      TestLLM.text("Next answer", "next"),
+    )
+    yield* s.runPrompt("Earlier question")
+    yield* s.session.synthetic({ sessionID, text: "Context", resume: false })
+    const gate = yield* s.llm.gate()
+    yield* s.session.compact({ sessionID })
+    yield* gate.started
+    yield* s.session.prompt({ sessionID, text: "New question", delivery: "queue" })
+    yield* gate.release
+    yield* s.session.wait(sessionID)
+    expect(s.requests).toHaveLength(3)
+    expect(userTexts(s.requests[2]).slice(-2)).toEqual(["Context", "New question"])
+    expect(yield* s.inbox).toEqual([])
+  })
+
+  scenario("an explicit wake still delivers a deferred notice after manual compaction", function* (s) {
+    yield* s.llm.push(
+      TestLLM.text("Earlier answer", "answer"),
+      TestLLM.text("## Objective\n- Earlier work", "summary"),
+      TestLLM.text("Handled", "handled"),
+    )
+    yield* s.runPrompt("Earlier question")
+    const info = yield* s.session.synthetic({ sessionID, text: "Background result", resume: false, delivery: "queue" })
+    yield* s.session.compact({ sessionID })
+    yield* s.session.wait(sessionID)
+    expect(s.requests).toHaveLength(2)
+    yield* s.session.steerInbox({ sessionID, inboxID: info.id })
+    yield* s.session.wait(sessionID)
+    expect(userTexts(s.requests[2]).at(-1)).toBe("Background result")
+    expect(yield* s.inbox).toEqual([])
+  })
+
   scenario("explains when manual compaction has no history", function* (s) {
     const compaction = yield* s.session.compact({ sessionID })
 

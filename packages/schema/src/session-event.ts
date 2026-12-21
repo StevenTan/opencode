@@ -223,6 +223,7 @@ export const InboxEnqueued = Event.durable({
   schema: {
     ...InboxRef,
     item: SessionInbox.Item,
+    passive: Schema.Boolean.pipe(optional),
   },
 })
 export type InboxEnqueued = typeof InboxEnqueued.Type

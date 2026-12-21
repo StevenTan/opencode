@@ -81,6 +81,7 @@ const layer = Layer.effect(
       const advanceToStep = Effect.fn("SessionRunner.advanceToStep")(() =>
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
+            let requireWake = false
             while (true) {
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
@@ -98,6 +99,7 @@ const layer = Layer.effect(
                     db,
                     sessionID,
                     entering || !continuing ? "input" : "steer",
+                    requireWake,
                   )
                   if (next?.type === "compaction")
                     yield* bus.publishAll([
@@ -172,6 +174,7 @@ const layer = Layer.effect(
                   return yield* Effect.failCause(compacted.cause)
                 }
                 force = false
+                requireWake = !continuing && !stepped
                 continue
               }
               if (!force && !continuing && (!pending || (pending.delivery === "queue" && promotable === "steer"))) {
@@ -196,9 +199,10 @@ const layer = Layer.effect(
                     bus,
                     sessionID,
                     entering && !continuing ? promotable : "steer",
+                    requireWake,
                   )
                   // A control admitted during context preparation owns this boundary.
-                  if (promoted === undefined) return undefined
+                  if (promoted === undefined || (requireWake && promoted === 0)) return undefined
                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
                       onlyIfMissing: true,
