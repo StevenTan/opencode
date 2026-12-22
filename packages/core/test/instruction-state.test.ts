@@ -15,6 +15,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionSchema } from "@opencode/core/session/schema"
+import { SkillInstructions } from "@opencode/core/skill/instructions"
 import {
   InstructionBlobTable,
   InstructionStateTable,
@@ -80,6 +81,64 @@ const preview = (db: Database.Interface["db"], sessionID: SessionSchema.ID, inst
   )
 
 describe("InstructionState", () => {
+  it.live("keeps the OpenChamber skill prefix until compaction and appends only changes", () =>
+    Effect.gen(function* () {
+      const id = SessionSchema.ID.make("ses_skill_catalog")
+      const { db, events } = yield* setup(id)
+      const stable = { name: "stable", path: "/stable/SKILL.md", description: "unchanged" }
+      const edit = { name: "edit", path: "/old/SKILL.md", description: "before" }
+      const skills = [stable, edit, { ...stable, name: "retired" }]
+      const server = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          Bun.serve({
+            hostname: "127.0.0.1",
+            port: 0,
+            async fetch(request) {
+              if (request.headers.get("authorization") !== "Bearer fixture") return new Response(null, { status: 401 })
+              expect(new URL(request.url).pathname).toBe("/api/openchamber/skills")
+              expect(await request.json()).toEqual({ directory: "/project", rules: [] })
+              return Response.json({ text: JSON.stringify(skills), skills })
+            },
+          }),
+        ),
+        (server) => Effect.sync(() => server.stop(true)),
+      )
+      const load = () => SkillInstructions.openChamber(server.url.origin, "fixture", "/project", [])
+      const prepare = () => InstructionState.prepare(db, events, load(), id)
+      const initial = () => InstructionState.initial(db, id, load()).pipe(Effect.map(Instructions.join))
+      yield* prepare()
+      const prefix = yield* initial()
+      expect(prefix).toContain("before")
+      skills.splice(1, 2, { ...edit, path: "/new/SKILL.md", description: "after" }, { ...edit, name: "added" })
+      yield* prepare()
+      yield* prepare()
+      expect(yield* initial()).toBe(prefix)
+      const updates = yield* instructionEvents(db, id)
+      expect(updates).toHaveLength(2)
+      const delta = updates[1]?.data.text
+      expect(delta).toContain("after")
+      expect(delta).toContain("/new/SKILL.md")
+      expect(delta).toContain("added")
+      expect(delta).toContain("retired")
+      expect(delta).not.toContain("stable")
+      yield* InstructionState.advanceEpoch(db, id, updates[1].seq + 1)
+      expect(yield* initial()).toBe(JSON.stringify(skills))
+
+      // A manual checkpoint can observe another change before any regular turn.
+      const before = yield* initial()
+      skills.length = 0
+      const pending = yield* preview(db, id, load())
+      expect(yield* initial()).toBe(before)
+      expect(yield* instructionEvents(db, id)).toHaveLength(2)
+      if (!pending.skillUpdate) throw new Error("Expected a pending skill update")
+      const event = yield* events.publish(...pending.skillUpdate)
+      expect(event.data.text).toBeUndefined()
+      yield* InstructionState.advanceEpoch(db, id, event.durable.seq + 1)
+      expect(yield* initial()).toBe("[]")
+      expect((yield* preview(db, id, load())).update).toBe("")
+    }),
+  )
+
   it.effect("observes each source once without publishing events or inserting blobs", () =>
     Effect.gen(function* () {
       const sessionID = SessionSchema.ID.make("ses_instruction_observe")

@@ -144,12 +144,17 @@ const layer = Layer.effect(
       if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const permissions = Permission.merge(agent.info.permissions, session.permissions ?? [])
+      const url = process.env.OPENCHAMBER_AGENT_TOOL_URL
+      const token = process.env.OPENCHAMBER_AGENT_TOOL_TOKEN
       const loaded = yield* Effect.all(
         {
           tools: registry.snapshot(permissions, location),
           builtins: builtins.load(),
           discovery: discovery.load(),
-          skills: skillInstructions.load(permissions),
+          skills:
+            url && token
+              ? Effect.succeed(SkillInstructions.openChamber(url, token, location.directory, permissions))
+              : skillInstructions.load(permissions),
           references: referenceInstructions.load(),
           mcp: mcpInstructions.load(permissions),
           entries: entries.load(sessionID),

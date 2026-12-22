@@ -142,6 +142,7 @@ const layer = Layer.effect(
                     return yield* compaction.compact({
                       reason: "manual",
                       inputID: pending.id,
+                      skillUpdate: history.skillUpdate,
                       context: {
                         session: selected.session,
                         agent: selected.agent,

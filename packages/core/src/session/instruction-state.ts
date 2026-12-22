@@ -5,6 +5,7 @@ import { Effect, Option, Schema } from "effect"
 import type { Database } from "../database/database.js"
 import type { Bus } from "../bus.js"
 import { Instructions } from "../instructions/index.js"
+import { SkillInstructions } from "../skill/instructions.js"
 import { SessionEvent } from "./event.js"
 import { SessionSchema } from "./schema.js"
 import { InstructionBlobTable, InstructionStateTable } from "./sql.js"
@@ -200,7 +201,20 @@ export const preview = Effect.fn("InstructionState.preview")(function* (
     return { initial: Instructions.renderInitial(instructions, values), update: "" }
   }
   const stored = yield* loadBlobs(db, [...Object.values(state.initial_values), ...Object.values(state.current_values)])
+  // Manual compaction can be the first read after a catalog edit. Fold it into
+  // the next baseline only if the checkpoint commits, without a chat message.
+  const key = SkillInstructions.openChamberKey
+  const hash = result.delta[key]
+  const skillUpdate: Bus.PublishInput<typeof SessionEvent.InstructionsUpdated> | undefined =
+    hash && hash !== "removed"
+      ? [
+          SessionEvent.InstructionsUpdated,
+          { sessionID, delta: { [key]: hash } },
+          { commit: () => insertBlobs(db, { [hash]: result.blobs[hash] }) },
+        ]
+      : undefined
   return {
+    ...(skillUpdate && { skillUpdate }),
     initial: Instructions.renderInitial(instructions, dereference(state.initial_values, stored)),
     update: Instructions.renderUpdate(
       instructions,
