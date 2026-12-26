@@ -22,6 +22,7 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionStore } from "@opencode/core/session/store"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -30,6 +31,9 @@ import { testEffect } from "./lib/effect"
 
 const decode = (checkpoint: { readonly native: { readonly messages: unknown } }) =>
   Schema.decodeUnknownSync(SessionHistory.NativeWindow)(checkpoint.native.messages)
+
+const summaryText = (n: number) =>
+  Array.from({ length: 7 }, (_, i) => `## ${i + 1}. 章节\n- ${i === 0 ? `Structured history ${n}` : "无"}`).join("\n")
 
 const it = testEffect(
   AppNodeBuilder.build(
@@ -62,8 +66,9 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
   const hooks = yield* PluginHooks.Service
   const blocked = Deferred.makeUnsafe<void>()
   const hanging = Promise.withResolvers<Response>()
-  const state = { failure: false, flaky: false, hang: false, overflow: false, calls: 0 }
+  const state = { failure: false, flaky: false, hang: false, overflow: false, failSummary: false, calls: 0 }
   const bodies: Record<string, unknown>[] = []
+  const summaries: Record<string, unknown>[] = []
   const headers: Headers[] = []
   const server = yield* Effect.acquireRelease(
     Effect.sync(() =>
@@ -71,13 +76,32 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
         hostname: "127.0.0.1",
         port: 0,
         async fetch(request) {
+          const body = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))(
+            await request.text(),
+          )
+          if (JSON.stringify(body.input).includes("Fixture summary prompt")) {
+            summaries.push(body)
+            if (state.failSummary && endpoint)
+              return Response.json({ error: { message: "Summary failed" } }, { status: 400 })
+            const text = state.failSummary ? "I cannot help with that." : summaryText(summaries.length)
+            const item = { type: "message", id: "msg_summary", role: "assistant" }
+            const events = [
+              { type: "response.created", response: { id: "resp_summary" } },
+              { type: "response.output_item.added", item },
+              { type: "response.output_text.delta", item_id: item.id, delta: text },
+              { type: "response.output_item.done", item: { ...item, content: [{ type: "output_text", text }] } },
+              {
+                type: "response.completed",
+                response: { id: "resp_summary", status: "completed", usage: { input_tokens: 30, output_tokens: 6 } },
+              },
+            ]
+            return new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""), {
+              headers: { "content-type": "text/event-stream" },
+            })
+          }
           state.calls++
           headers.push(request.headers)
-          bodies.push(
-            Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)))(
-              await request.text(),
-            ),
-          )
+          bodies.push(body)
           if (state.hang) {
             Deferred.doneUnsafe(blocked, Effect.void)
             return hanging.promise
@@ -218,9 +242,8 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
     const messages = (yield* load).messages
     const last = messages.findLast((message) => message.type === "compaction" && message.status === "completed")
     if (!last || !SessionHistory.isNativeCompaction(last)) return yield* Effect.die("Missing native checkpoint")
-    expect(last.summary).toBe("")
     expect(last.metadata?.recent).toBeUndefined()
-    // Provider compaction has no summary, so the request usage is the only visible cost of the operation.
+    // The supplemental generation is billed separately from the native input count.
     expect(last.tokens).toMatchObject({ input: 20, output: 4 })
     return last
   })
@@ -235,6 +258,7 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
     load,
     requests,
     bodies,
+    summaries,
     headers,
     state,
     blocked,
@@ -255,6 +279,7 @@ it.live(
       yield* fixture.prompt("Synthetic context, not a user request", true)
       expect(yield* fixture.compact).toEqual({ status: "completed" })
       const first = yield* fixture.checkpoint
+      expect(first.summary).toBe("")
       expect(decode(first).map((message) => message.role)).toEqual(["user", "assistant"])
       expect(JSON.stringify(first.native.messages)).not.toContain("Synthetic context")
       expect(fixture.bodies[0]).toMatchObject({
@@ -345,7 +370,10 @@ for (const endpoint of [false, true]) {
               )
                 return new Response(null, { status: 401 })
               requests.push(await request.json())
-              return Response.json({ text: `<recent-context>history ${requests.length}</recent-context>` })
+              return Response.json({
+                text: `<recent-context>history ${requests.length}</recent-context>`,
+                prompt: "Fixture summary prompt",
+              })
             },
           }),
         ),
@@ -362,7 +390,13 @@ for (const endpoint of [false, true]) {
       process.env.OPENCHAMBER_AGENT_TOOL_TOKEN = "fixture"
       yield* fixture.prompt("First real user request")
       expect(yield* fixture.compact).toEqual({ status: "completed" })
-      const first = decode(yield* fixture.checkpoint)
+      const checkpoint = yield* fixture.checkpoint
+      expect(checkpoint.summary).toBe(summaryText(1))
+      expect(yield* fixture.store.get(fixture.sessionID)).toMatchObject({ tokens: { input: 50, output: 10 } })
+      expect(fixture.summaries[0]?.tool_choice).toBe("none")
+      expect(JSON.stringify(fixture.summaries[0])).toContain("First real user request")
+      expect(JSON.stringify(fixture.bodies[0])).not.toContain("Fixture summary prompt")
+      const first = decode(checkpoint)
       expect(first.map((m) => m.role)).toEqual(["user", "assistant"])
       expect(first[0]?.content).toEqual([Message.text("<recent-context>history 1</recent-context>")])
       expect(JSON.stringify(first[1])).toContain("encrypted_1")
@@ -387,7 +421,19 @@ for (const endpoint of [false, true]) {
       })
       yield* fixture.prompt("Unanswered question")
       expect(yield* fixture.overflow).toEqual({ status: "completed" })
-      const second = decode(yield* fixture.checkpoint)
+      const next = yield* fixture.checkpoint
+      const second = decode(next)
+      expect(next.summary).toBe(summaryText(2))
+      expect(fixture.summaries).toHaveLength(2)
+      for (const request of [fixture.bodies[1], fixture.summaries[1]]) {
+        expect(JSON.stringify(request).match(/Structured history 1/g)).toHaveLength(1)
+        expect(JSON.stringify(request)).not.toContain("Unanswered question")
+      }
+      const replay = JSON.stringify(toLLMMessages([next], fixture.model.ref))
+      expect(replay).not.toContain("Structured history 1")
+      expect(replay.match(/Structured history 2/g)).toHaveLength(1)
+      expect(replay.match(/Unanswered question/g)).toHaveLength(1)
+      expect(replay).not.toContain("Fixture summary prompt")
       expect(requests).toEqual(
         [1, 2].map((userCount) => ({ sessionID: fixture.sessionID, through: expect.any(String), userCount })),
       )
@@ -400,6 +446,16 @@ for (const endpoint of [false, true]) {
       expect(second[2]?.content).toEqual([Message.text("Unanswered question")])
       expect(second[0]?.content).toEqual([Message.text("<recent-context>history 2</recent-context>")])
       expect(JSON.stringify(second[1])).toContain("encrypted_2")
+
+      fixture.state.failSummary = true
+      yield* fixture.prompt("Third request")
+      expect(yield* fixture.compact).toEqual({ status: "completed" })
+      const third = yield* fixture.checkpoint
+      expect(fixture.summaries).toHaveLength(3)
+      expect(third.summary).toBe("")
+      expect(toLLMMessages([third], fixture.model.ref)).toEqual([...decode(third)])
+      expect(JSON.stringify(third.native.messages)).toContain("encrypted_3")
+      expect(JSON.stringify(third.native.messages)).toContain("history 3")
     }),
   )
 }

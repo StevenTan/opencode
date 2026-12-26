@@ -10,6 +10,7 @@ import {
   LLMEvent,
   type LLMRequest,
   Message,
+  ToolChoice,
   type ToolEntry,
   UnknownProviderError,
   type Usage,
@@ -575,8 +576,10 @@ export const layer = Layer.effect(
             signal,
           })
           if (!response.ok) throw new Error(`HTTP ${response.status}`)
-          const result = Schema.decodeUnknownSync(Schema.Struct({ text: Schema.String }))(await response.json())
-          return result.text ? Message.user(result.text) : undefined
+          const result = Schema.decodeUnknownSync(
+            Schema.Struct({ text: Schema.String, prompt: Schema.optional(Schema.String) }),
+          )(await response.json())
+          return { recent: result.text ? Message.user(result.text) : undefined, prompt: result.prompt?.trim() }
         },
         catch: (cause): Failure => ({
           error: {
@@ -620,8 +623,9 @@ export const layer = Layer.effect(
       const pending = toLLMMessages(context.messages.slice(split), context.model.ref)
       const prepared = yield* prepare(context, covered, budget, "session")
       // The managed window replaces retained user copies. Keep it outside the request and its retry loop.
-      const recent =
+      const history =
         managed && !prepared.event.result ? yield* openChamberHistory(context, covered, url, token) : undefined
+      const recent = history?.recent
 
       const toResult = (window: ReadonlyArray<Message>, usage: Usage | undefined) =>
         spend(context.session.id, usage && SessionUsage.record(usage, context.model.cost)).pipe(
@@ -659,7 +663,45 @@ export const layer = Layer.effect(
         return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.route.id}`)
       }
 
-      return yield* deliver(trigger, prepared, budget, send)
+      const native = deliver(trigger, prepared, budget, send)
+      const prompt = history?.prompt
+      if (!prompt) return yield* native
+
+      // Use the same frozen transcript, but keep the extra generation off the session's WebSocket.
+      const summarize = (request: LLMRequest) =>
+        Effect.gen(function* () {
+          const input = fitOutput(
+            { ...request, messages: [...request.messages, Message.user(prompt)], toolChoice: ToolChoice.make("none") },
+            context.model.limit,
+          )
+          const reply = yield* llm.generate(input, { http: prepared.options.http })
+          yield* bus.publish(SessionEvent.UsageRecorded, {
+            sessionID: context.session.id,
+            source: "generate",
+            ...SessionUsage.record(reply.usage, context.model.cost),
+          })
+          const text = reply.text.trim()
+          // Refusals can also arrive as ordinary text with a stop finish reason.
+          const sections = Array.from(text.matchAll(/^## (\d+)\. .+$/gm), (match) => match[1])
+          if (reply.finishReason.normalized !== "stop" || sections.join(",") !== "1,2,3,4,5,6,7") {
+            return yield* Effect.fail<Failure>({
+              error: { type: "compaction.failed", message: "Incomplete OpenChamber summary" },
+            })
+          }
+          return { text }
+        })
+      const [checkpoint, summary] = yield* Effect.all(
+        [native, Effect.result(deliver(trigger, prepared, budget - Token.estimate(prompt), summarize))],
+        { concurrency: 2 },
+      )
+      if (Result.isFailure(summary)) {
+        yield* Effect.logWarning("OpenChamber summary unavailable, keeping native checkpoint", {
+          sessionID: context.session.id,
+          error: summary.failure.error.type,
+        })
+        return checkpoint
+      }
+      return { ...checkpoint, text: summary.success.text, metadata: { openchamberSummary: true } }
     })
 
     /**

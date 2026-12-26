@@ -292,7 +292,10 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, providerMe
     case "compaction": {
       if (message.status !== "completed") return []
       // History selection only keeps native windows the target model can replay.
-      if (message.native?.messages !== undefined) return [...decodeNativeWindow(message.native.messages)]
+      const native = SessionHistory.isNativeCompaction(message)
+        ? decodeNativeWindow(message.native.messages)
+        : undefined
+      if (native && message.metadata?.openchamberSummary !== true) return [...native]
       const kept = SessionRecentText.kept(message)
       return [
         Message.make({
@@ -307,6 +310,7 @@ function toLLMMessage(message: SessionMessage.Info, model: Model.Ref, providerMe
             "</conversation-checkpoint>",
           ].join("\n"),
         }),
+        ...(native ?? []),
       ]
     }
   }
