@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import { Message } from "@opencode/ai/effect"
 import type { FileSystem } from "@opencode/core/filesystem"
 import { DateTime, Effect, Fiber, Layer, LayerMap, Schema, Stream } from "effect"
 import path from "path"
@@ -40,6 +41,8 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Skill } from "@opencode/core/skill"
 import { tmpdirScoped } from "./fixture/tmpdir"
+import { withEnv } from "./fixture/env"
+import { toLLMMessages } from "@opencode/core/session/runner/to-llm-message"
 import { testEffect } from "./lib/effect"
 import { Config } from "@opencode/core/config"
 import { Flag } from "@opencode/core/flag"
@@ -1470,6 +1473,70 @@ describe("Session.inbox", () => {
       expect(yield* session.inbox(Session.ID.make("ses_missing")).pipe(Effect.flip)).toMatchObject({
         _tag: "Session.NotFoundError",
       })
+    }),
+  )
+
+  it.effect("numbers managed user inputs on delivery without rewriting old prompts or counting context", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const session = yield* Session.Service
+      const bus = yield* Bus.Service
+      const { db } = yield* Database.Service
+      const model = Model.Ref.make({ id: Model.ID.make("model"), providerID: Provider.ID.make("provider") })
+      const read = Effect.fnUntraced(function* (id: Session.ID) {
+        const messages = yield* session.messages({ sessionID: id, order: "asc" })
+        return toLLMMessages(
+          messages.filter((item) => item.type === "user"),
+          model,
+        ).map((item) => item.content)
+      })
+      yield* session.prompt({ sessionID, text: "old", resume: false })
+      yield* SessionInbox.promote(db, bus, sessionID, "input")
+      yield* withEnv({ OPENCHAMBER_AGENT_TOOL_URL: "http://127.0.0.1", OPENCHAMBER_AGENT_TOOL_TOKEN: "fixture" }, () =>
+        Effect.gen(function* () {
+          const queued = yield* session.prompt({ sessionID, text: "later", delivery: "queue", resume: false })
+          const discarded = yield* session.prompt({ sessionID, text: "discard", resume: false })
+          yield* session.cancelInbox({ sessionID, inboxID: discarded.id })
+          yield* session.synthetic({
+            sessionID,
+            text: "context",
+            metadata: { transferCheckpoint: true, openchamberUserOffset: 3 },
+            resume: false,
+          })
+          const now = yield* session.prompt({
+            sessionID,
+            text: "now",
+            metadata: { openchamberUserOffset: 3 },
+            resume: false,
+          })
+          yield* SessionInbox.promote(db, bus, sessionID, "steer")
+          yield* SessionInbox.promote(db, bus, sessionID, "input")
+          const prefix = ["old", "[user 5]\nnow"]
+          const text = (text: string) => [Message.text(text)]
+          expect(yield* read(sessionID)).toEqual([...prefix, "[user 6]\nlater"].map(text))
+          const child = yield* session.fork({ sessionID })
+          yield* session.prompt({ sessionID: child.id, text: "branch", resume: false })
+          yield* SessionInbox.promote(db, bus, child.id, "input")
+          expect(yield* read(child.id)).toEqual([...prefix, "[user 6]\nlater", "[user 7]\nbranch"].map(text))
+          yield* bus.publish(SessionEvent.RevertEvent.Staged, {
+            sessionID,
+            revert: { messageID: queued.id, files: [] },
+          })
+          yield* session.prompt({ sessionID, text: "replacement", resume: false })
+          yield* SessionInbox.promote(db, bus, sessionID, "input")
+          expect(yield* read(sessionID)).toEqual([...prefix, "[user 6]\nreplacement"].map(text))
+          expect(yield* session.messages({ sessionID, order: "asc" })).toMatchObject([
+            { text: "old" },
+            { text: "context" },
+            { text: "now" },
+            { text: "replacement" },
+          ])
+          yield* bus.publish(SessionEvent.RevertEvent.Staged, { sessionID, revert: { messageID: now.id, files: [] } })
+          yield* session.prompt({ sessionID, text: "command", resume: false })
+          yield* SessionInbox.promote(db, bus, sessionID, "input")
+          expect(yield* read(sessionID)).toEqual(["old", "[user 5]\ncommand"].map(text))
+        }),
+      )
     }),
   )
 

@@ -84,7 +84,10 @@ export const prepare = Effect.fn("SessionPrompt.prepare")(function* (request: {
       agents: input.agents,
       files,
       skills: selected?.length ? selected : undefined,
-      metadata: event.metadata,
+      metadata:
+        process.env.OPENCHAMBER_AGENT_TOOL_URL && process.env.OPENCHAMBER_AGENT_TOOL_TOKEN
+          ? { ...event.metadata, openchamberNumbered: true }
+          : event.metadata,
     }),
     delivery: event.delivery,
   } satisfies SessionInbox.Item

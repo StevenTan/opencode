@@ -1,7 +1,7 @@
 export * as SessionProjector from "./projector.js"
 
 import { castDraft, produce, type WritableDraft } from "immer"
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm"
+import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm"
 import { DateTime, Effect, Layer, Option, Schema, Stream } from "effect"
 import path from "path"
 import { Config } from "../config.js"
@@ -795,6 +795,44 @@ function partRowWrites(db: DatabaseService, event: MessageEvent): Writes {
 const encodeStored = (message: SessionMessage.Info | SessionStored.User) =>
   message.type === "user" ? encodeStoredUser(message) : encodeMessage(message)
 
+const deliveredUserMetadata = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+  metadata: SessionStored.User["metadata"],
+) {
+  if (metadata?.openchamberNumbered !== true) return metadata
+  const table = SessionMessageTable
+  const session = eq(table.session_id, sessionID)
+  const offset = metadata.openchamberUserOffset
+  const imported =
+    typeof offset === "number" && Number.isSafeInteger(offset) && offset >= 0
+      ? offset
+      : yield* db
+          .select({ value: sql<number>`json_extract(${table.data}, '$.metadata.openchamberUserOffset')` })
+          .from(table)
+          .where(
+            and(
+              session,
+              inArray(table.type, ["user", "synthetic"]),
+              sql`json_type(${table.data}, '$.metadata.openchamberUserOffset') = 'integer'`,
+            ),
+          )
+          .orderBy(desc(table.seq))
+          .limit(1)
+          .get()
+          .pipe(
+            Effect.map((row) => row?.value ?? 0),
+            Effect.orDie,
+          )
+  const prior = yield* db
+    .select({ users: count() })
+    .from(table)
+    .where(and(session, eq(table.type, "user")))
+    .get()
+    .pipe(Effect.orDie)
+  return { ...metadata, openchamberUserOffset: imported, openchamberUserNumber: imported + (prior?.users ?? 0) + 1 }
+})
+
 const insertMessage = Effect.fnUntraced(function* (
   db: DatabaseService,
   event: SessionEvent.DurableEvent,
@@ -1016,7 +1054,7 @@ const layer = Layer.effectDiscard(
           yield* insertMessage(db, event, {
             id: input.id,
             type: "user",
-            metadata: input.payload.metadata,
+            metadata: yield* deliveredUserMetadata(db, event.data.sessionID, input.payload.metadata),
             text: input.payload.text,
             files: input.payload.files,
             agents: input.payload.agents,
