@@ -243,6 +243,7 @@ export class Vm {
   sliceStart = -1
   sliced = false
   outcome: Completion | undefined = undefined
+  explicitReturn = false
   /** Round-trip test mode (task C): slice after this many fuel ticks, so the run is saved and restored all through. */
   tripEvery = 0
 
@@ -1693,7 +1694,9 @@ export class Vm {
     if (frame.mode === Mode.PROGRAM) {
       frame.pc = pc
       frame.sp = sp
-      return this.finishProgram(frame, v)
+      // END_PROGRAM carries the last expression, unlike an explicit RETURN.
+      const discard = this.explicitReturn && (frame.code.code[pc]! & 0xff) === Op.END_PROGRAM
+      return this.finishProgram(frame, discard ? undefined : v)
     }
     frames.pop()
     this.release(frame)

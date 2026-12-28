@@ -60,6 +60,7 @@ export type Options<G extends Globals = Globals> = {
   /** Module names that load a global, beyond its own name: `{ bun: "Bun" }` makes `import "bun"` load `Bun`. */
   readonly modules?: Readonly<Record<string, string>> | undefined
   readonly limits?: Limits | undefined
+  readonly explicitReturn?: boolean | undefined
   readonly translate?: Translate | undefined
 }
 
@@ -121,6 +122,7 @@ type ServicesOf<T, Depth extends ReadonlyArray<unknown>> = Depth["length"] exten
 export const make = <const G extends Globals = {}>(options: Options<G> = {}): Runtime<Services<G>> => {
   type R = Services<G>
   const setup: Setup<R> = {
+    explicitReturn: options.explicitReturn,
     limits: {
       timeoutMs: validateLimit("timeoutMs", options.limits?.timeoutMs, 1),
       maxOutputBytes: validateLimit("maxOutputBytes", options.limits?.maxOutputBytes, 0),

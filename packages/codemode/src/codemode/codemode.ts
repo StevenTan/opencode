@@ -78,6 +78,10 @@ export type SuspendOptions = {
 export type Options<Provided extends Record<string, unknown> = {}, Extensions extends ReadonlyArray<Extension> = []> = {
   /** Explicit tools exposed to the program as `tools`. */
   tools?: Provided & Tools<Services<Provided>>
+  /** Optional shorthand paths and positional globals backed by registered tools. */
+  toolBindings?: ToolRuntime.ToolBindings
+  /** Only an explicit top-level return contributes a value. Defaults to returning the last expression. */
+  explicitReturn?: boolean
   /** Hooks around every tool and extension call the program makes; see `Hooks`. */
   hooks?: ToolRuntime.Hooks<Environment<Provided, Extensions>>
   /** Host functions and objects exposed as globals, also importable by Node module name; see `Extension.make`. */
@@ -233,6 +237,10 @@ export function make<
   const hooks = options.hooks ?? {}
   const extensions: ReadonlyArray<Extension> = options.extensions ?? []
   const bound = new Set([...globalNames, "tools", "search"])
+  for (const name of Object.keys(options.toolBindings?.globals ?? {})) {
+    if (bound.has(name)) throw new TypeError(`Tool global "${name}" is already defined.`)
+    bound.add(name)
+  }
   for (const extension of extensions) {
     for (const name of Object.keys(extension.globals)) {
       if (bound.has(name)) throw new TypeError(`Extension "${extension.name}" global "${name}" is already defined.`)
@@ -254,8 +262,9 @@ export function make<
     if (known !== undefined) return known
     // The tools' and extensions' environment, which the language runtime can't infer through them.
     const made = Language.Runtime.make({
+      explicitReturn: options.explicitReturn,
       globals: (run) => ({
-        ...ToolRuntime.globals(prepared, hooks, run, limits.maxToolCalls),
+        ...ToolRuntime.globals(prepared, hooks, run, limits.maxToolCalls, options.toolBindings),
         ...Object.fromEntries(
           picked.flatMap((extension) =>
             Object.entries(extension.globals).map(([name, value]) => [

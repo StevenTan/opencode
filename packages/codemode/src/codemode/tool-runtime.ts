@@ -528,6 +528,7 @@ const resolve = <R>(
   root: ToolNode<R>,
   path: ReadonlyArray<string>,
   index: ReadonlyArray<SearchEntry>,
+  search: boolean,
 ): Tool<R> | HostFailure => {
   const segments = canonicalSegments(path)
   const node = lookup(root, segments)
@@ -544,7 +545,7 @@ const resolve = <R>(
       closest
         ? `Unknown tool '${name}'. Did you mean ${toolExpression(closest.description.path)}?`
         : `Unknown tool '${name}'.`,
-      ["Use search to find available tools."],
+      search ? ["Use search to find available tools."] : [],
     )
   }
   if (node.tool === undefined) {
@@ -560,11 +561,13 @@ const resolve = <R>(
       shown.length === 0
         ? `Tool '${name}' is not callable.`
         : `Tool '${name}' is not callable, it is a namespace. Did you mean ${new Intl.ListFormat("en", { type: "disjunction" }).format(shown)}?`,
-      [
-        more > 0
-          ? `${more} more under '${name}'. Use search({ namespace: ${JSON.stringify(name)} }) to list them.`
-          : "Use search to find available tools.",
-      ],
+      search
+        ? [
+            more > 0
+              ? `${more} more under '${name}'. Use search({ namespace: ${JSON.stringify(name)} }) to list them.`
+              : "Use search to find available tools.",
+          ]
+        : [],
     )
   }
   return node.tool
@@ -593,6 +596,20 @@ type State = {
 export const toolCalls = (metadata: Json): Array<ToolCall> =>
   metadata === null ? [] : (metadata as unknown as State).calls.map((call) => ({ name: call.name }))
 
+export type ToolBindings = {
+  /** Omit both built-in search functions and expose only registered top-level names. */
+  readonly search?: boolean
+  /** Short names under tools, mapped to canonical tool paths. */
+  readonly aliases?: Readonly<Record<string, string>>
+  /** Map positional arguments to input fields and optionally project one output field. */
+  readonly globals?: Readonly<
+    Record<string, { readonly tool: string; readonly parameters: ReadonlyArray<string>; readonly result?: string }>
+  >
+}
+
+const isObjectResult = (value: Json | undefined): value is { readonly [key: string]: Json } =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+
 /**
  * The `tools` and `search` globals of one run, over tools prepared once for the runtime. The run's budget and its
  * admitted calls live in `run.metadata`, so a resumed run goes on counting where it was saved. Arguments arrive as
@@ -603,7 +620,8 @@ export const globals = <R>(
   hooks: Hooks<R>,
   run: Run,
   maxToolCalls: number | undefined,
-): { readonly tools: Host.Namespace<R>; readonly search: Host.Fn<R> } => {
+  bindings: ToolBindings = {},
+) => {
   const state = (run.metadata ??= { maxToolCalls: maxToolCalls ?? null, calls: [] }) as unknown as State
   // The input of each durable call started in this runtime, for `tool.after` once it ends.
   const invocations = new Map<string, ToolInvocation>()
@@ -637,7 +655,9 @@ export const globals = <R>(
         `Invalid input for tool '${name}': ${String(cause)}`,
         name === "search"
           ? ['Pass search a query string or an object, such as search("issues") or search({ namespace: "github" }).']
-          : ["The signature may have changed. Use search to get the current signature."],
+          : bindings.search === false
+            ? []
+            : ["The signature may have changed. Use search to get the current signature."],
       )
     }
   }
@@ -787,6 +807,62 @@ export const globals = <R>(
     return made as Host.Fn<R> | Host.DurableFn<R>
   }
 
+  // Resolve only against this run's inventory. An absent tool grants no shortcut.
+  const aliases = new Map<string, Host.Fn<R> | Host.DurableFn<R>>()
+  for (const [name, path] of Object.entries(bindings.aliases ?? {})) {
+    const tool = lookup(root, path.split("."))?.tool
+    if (!tool) continue
+    if (root.children.has(name)) throw new TypeError(`Tool "${name}" is already defined.`)
+    aliases.set(name, toolFunction(path, tool))
+  }
+  const helpers: Record<string, Host.Fn<R>> = Object.create(null)
+  for (const [name, binding] of Object.entries(bindings.globals ?? {})) {
+    const tool = lookup(root, binding.tool.split("."))?.tool
+    if (!tool) continue
+    const execute = tool.execute
+    if ("_tag" in execute && execute._tag === "CodeModeDurable") {
+      throw new TypeError(`Tool global "${name}" requires a non-durable tool.`)
+    }
+    const idempotent = "_tag" in execute && execute._tag === "CodeModeIdempotent"
+    helpers[name] = Host.fn(
+      (args: ReadonlyArray<unknown>, call) => {
+        const input = Object.fromEntries(binding.parameters.map((field, i) => [field, args[i]]))
+        const fn = "_tag" in execute ? execute.execute : execute
+        const effect = executeTool(binding.tool, tool, fn, [input], call, idempotent)
+        const field = binding.result
+        if (field === undefined) return effect
+        return Effect.map(effect, (value) =>
+          isObjectResult(value) && Object.hasOwn(value, field) ? value[field] : undefined,
+        )
+      },
+      { type: "async", idempotent },
+    )
+  }
+
+  const resolvePath = (path: ReadonlyArray<string>) => {
+    const found = resolve(root, path, prepared.searchIndex, bindings.search !== false)
+    // Tools are async, so a call to a missing one rejects its promise rather than throwing at the call.
+    return found instanceof HostFailure
+      ? Host.fn(() => Effect.fail(found), { type: "async" })
+      : toolFunction(canonicalSegments(path).join("."), found)
+  }
+  if (bindings.search === false) {
+    // A lazy namespace makes even a missing property look callable. Bind the root explicitly
+    // so typeof tools.search is undefined, keeping each registered namespace lazy.
+    const tools: Record<string, Host.Fn<R> | Host.DurableFn<R> | Host.Namespace<R>> = Object.create(null)
+    for (const [name, fn] of aliases) tools[name] = fn
+    for (const [name, node] of root.children) {
+      tools[name] =
+        node.tool && !node.children.size
+          ? toolFunction(name, node.tool)
+          : Host.namespace<R>({
+              keys: (path) => namespaceKeys(root, [name, ...path]),
+              resolve: (path) => resolvePath([name, ...path]),
+            })
+    }
+    return { ...helpers, tools }
+  }
+
   // `search("notes")` is shorthand for `search({ query: "notes" })`.
   const searchCall = (args: ReadonlyArray<unknown>, call: Host.Call) =>
     executeTool(
@@ -802,18 +878,17 @@ export const globals = <R>(
   const searchAlias = Host.fn(searchCall, { type: "async" })
 
   return {
+    ...helpers,
     tools: Host.namespace<R>({
-      keys: (path) => namespaceKeys(root, path),
+      keys: (path) => (path.length ? namespaceKeys(root, path) : [...root.children.keys(), ...aliases.keys()]),
       resolve: (path) => {
         const segments = canonicalSegments(path)
+        const alias = segments.length === 1 && aliases.get(segments[0]!)
+        if (alias) return alias
         if (segments.length === 1 && segments[0] === "search" && lookup(root, segments) === undefined) {
           return searchAlias as Host.Fn<R>
         }
-        const found = resolve(root, path, prepared.searchIndex)
-        // Tools are async, so a call to a missing one rejects its promise rather than throwing at the call.
-        return found instanceof HostFailure
-          ? Host.fn(() => Effect.fail(found), { type: "async" })
-          : toolFunction(segments.join("."), found)
+        return resolvePath(path)
       },
     }),
     search: search as Host.Fn<R>,

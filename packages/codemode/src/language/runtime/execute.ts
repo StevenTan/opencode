@@ -70,6 +70,7 @@ type Globals<R> = (ctx: Interpreter<R>) => ReadonlyArray<readonly [string, Value
 
 /** How a runtime runs programs: its limits and host globals, shared by every run it starts. */
 export type Setup<R> = {
+  readonly explicitReturn?: boolean | undefined
   readonly limits: Limits
   readonly translate?: Required<Translate> | undefined
   /** Each run's host globals (see `Host`): made when it starts, and again for a restored run. */
@@ -179,6 +180,7 @@ const instantiate = <R>(setup: Setup<R>, run: Run, bindings?: Readonly<Record<st
         ? undefined
         : (ctx) => Object.entries(bindings).map(([name, value]) => [name, fromJson(ctx, value)] as const),
   })
+  ctx.vm.explicitReturn = setup.explicitReturn ?? false
   if (roundTrip) ctx.vm.tripEvery = ROUND_TRIP_TICKS
   return ctx
 }

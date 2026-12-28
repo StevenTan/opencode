@@ -22,6 +22,46 @@ const failure = async (runtime: CodeMode.Runtime, code: string) => {
   return result.error
 }
 
+test("tool shortcuts use the canonical tool, its hooks and call budget without built-in search", async () => {
+  const seen: string[] = []
+  const runtime = CodeMode.make({
+    tools: {
+      "cache.get": Tool.make({
+        description: "Get",
+        input: Schema.Struct({ key: Schema.String }),
+        output: Schema.Struct({ value: Schema.String }),
+        execute: (input) => Effect.succeed({ value: input.key }),
+      }),
+    },
+    toolBindings: {
+      search: false,
+      aliases: { get: "cache.get" },
+      globals: { load: { tool: "cache.get", parameters: ["key"], result: "value" } },
+    },
+    hooks: {
+      "tool.before": (call) =>
+        Effect.sync(() => {
+          seen.push(call.name)
+        }),
+    },
+    limits: { maxToolCalls: 2 },
+  })
+  const result = await Effect.runPromise(
+    runtime.execute(`return [typeof search, typeof tools.search, await load("a"), await tools.get({key:"b"})]`),
+  )
+  expect(result).toMatchObject({
+    ok: true,
+    value: ["undefined", "undefined", "a", { value: "b" }],
+    toolCalls: [{ name: "cache.get" }, { name: "cache.get" }],
+  })
+  expect(seen).toEqual(["cache.get", "cache.get"])
+  expect((await failure(runtime, 'await load("a"); await tools.cache.get({key:"b"}); await load("c")')).kind).toBe(
+    "ToolCallLimitExceeded",
+  )
+  expect((await failure(runtime, "await load(42)")).kind).toBe("InvalidToolInput")
+  expect((await failure(runtime, "await tools.cache.missing()")).suggestions ?? []).toEqual([])
+})
+
 describe("dotted tool names", () => {
   const runtime = CodeMode.make({ tools: { api: { "issues.list": echo("List issues", "listed") } } })
 

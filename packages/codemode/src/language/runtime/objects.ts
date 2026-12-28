@@ -650,7 +650,7 @@ export class HeadersObj extends Wrapper {
   override inspect() {
     return `Headers ${JSON.stringify(Object.fromEntries(this.headers))}`
   }
-  override toHost() {
+  override toHost(): Headers {
     return new Headers(this.headers)
   }
   override iterator(builtins: Builtins) {
