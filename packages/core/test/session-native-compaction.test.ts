@@ -83,7 +83,7 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
             summaries.push(body)
             if (state.failSummary && endpoint)
               return Response.json({ error: { message: "Summary failed" } }, { status: 400 })
-            const text = state.failSummary ? "I cannot help with that." : summaryText(summaries.length)
+            const text = state.failSummary ? "I cannot help with that." : summaryText(summaries.length) + "\n123.output.txt"
             const item = { type: "message", id: "msg_summary", role: "assistant" }
             const events = [
               { type: "response.created", response: { id: "resp_summary" } },
@@ -364,11 +364,16 @@ for (const endpoint of [false, true]) {
             hostname: "127.0.0.1",
             port: 0,
             async fetch(request) {
-              if (
-                request.headers.get("authorization") !== "Bearer fixture" ||
-                new URL(request.url).pathname !== "/compaction-history"
-              )
-                return new Response(null, { status: 401 })
+              if (request.headers.get("authorization") !== "Bearer fixture") return new Response(null, { status: 401 })
+              const path = new URL(request.url).pathname
+              if (path === "/compaction-summary") {
+                const body = Schema.decodeUnknownSync(Schema.Struct({ sessionID: Schema.String, summary: Schema.String }))(
+                  await request.json(),
+                )
+                expect(body.sessionID).toBe(fixture.sessionID)
+                return Response.json({ summary: body.summary.replace("123.output.txt", "5/123.output.txt") })
+              }
+              if (path !== "/compaction-history") return new Response(null, { status: 404 })
               requests.push(await request.json())
               return Response.json({
                 text: `<recent-context>history ${requests.length}</recent-context>`,
@@ -391,7 +396,7 @@ for (const endpoint of [false, true]) {
       yield* fixture.prompt("First real user request")
       expect(yield* fixture.compact).toEqual({ status: "completed" })
       const checkpoint = yield* fixture.checkpoint
-      expect(checkpoint.summary).toBe(summaryText(1))
+      expect(checkpoint.summary).toBe(summaryText(1) + "\n5/123.output.txt")
       expect(yield* fixture.store.get(fixture.sessionID)).toMatchObject({ tokens: { input: 50, output: 10 } })
       expect(fixture.summaries[0]?.tool_choice).toBe("none")
       expect(JSON.stringify(fixture.summaries[0])).toContain("First real user request")
@@ -423,7 +428,7 @@ for (const endpoint of [false, true]) {
       expect(yield* fixture.overflow).toEqual({ status: "completed" })
       const next = yield* fixture.checkpoint
       const second = decode(next)
-      expect(next.summary).toBe(summaryText(2))
+      expect(next.summary).toBe(summaryText(2) + "\n5/123.output.txt")
       expect(fixture.summaries).toHaveLength(2)
       for (const request of [fixture.bodies[1], fixture.summaries[1]]) {
         expect(JSON.stringify(request).match(/Structured history 1/g)).toHaveLength(1)

@@ -688,7 +688,23 @@ export const layer = Layer.effect(
               error: { type: "compaction.failed", message: "Incomplete OpenChamber summary" },
             })
           }
-          return { text }
+          if (!url || !token || !/\d\.(?:input\.json|output\.txt)\b/.test(text)) return { text }
+          return yield* Effect.tryPromise({
+            try: async (signal) => {
+              const response = await fetch(url + "/compaction-summary", {
+                method: "POST",
+                headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+                body: JSON.stringify({ sessionID: context.session.id, summary: text }),
+                signal,
+              })
+              if (!response.ok) throw new Error("HTTP " + response.status)
+              const result = Schema.decodeUnknownSync(Schema.Struct({ summary: Schema.String }))(await response.json())
+              return { text: result.summary }
+            },
+            catch: (cause): Failure => ({
+              error: { type: "compaction.failed", message: "Could not check archive references: " + String(cause) },
+            }),
+          })
         })
       const [checkpoint, summary] = yield* Effect.all(
         [native, Effect.result(deliver(trigger, prepared, budget - Token.estimate(prompt), summarize))],
