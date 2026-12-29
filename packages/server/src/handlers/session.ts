@@ -583,8 +583,13 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.generate",
         Effect.fn(function* (ctx) {
+          const trigger = ctx.request.headers["x-openchamber-composer-prediction"]
           const result = yield* session
-            .generate({ sessionID: ctx.params.sessionID, prompt: ctx.payload.prompt })
+            .generate({
+              sessionID: ctx.params.sessionID,
+              prompt: ctx.payload.prompt,
+              composerPrediction: trigger === "live" || trigger === "catch_up" ? trigger : undefined,
+            })
             .pipe(
               Effect.mapError((error) =>
                 error._tag === "Session.NotFoundError"

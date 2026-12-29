@@ -11,7 +11,7 @@ import {
   TransportError,
   type LLMRequest,
 } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/protocols"
+import { OpenAIChat, OpenAIResponses } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
 import type { StreamOptions } from "@opencode/ai/route"
 import { Agent } from "@opencode/core/agent"
@@ -95,19 +95,22 @@ const client = Layer.mock(LLMClient.Service)({
     }),
 })
 const models = Layer.mock(SessionRunnerModel.Service)({
-  resolve: () =>
+  resolve: (session) =>
     Effect.succeed(
-      SessionRunnerModel.resolved(model, {
-        capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
-        cost: [
-          {
-            input: Money.USDPerMillionTokens.make(1),
-            output: Money.USDPerMillionTokens.make(2),
-            cache: { read: Money.USDPerMillionTokens.make(0.1), write: Money.USDPerMillionTokens.make(0.5) },
-          },
-        ],
-        limit: { context: 200_000, output: 32_000 },
-      }),
+      SessionRunnerModel.resolved(
+        session.model?.providerID === "openai" ? OpenAIResponses.route.model({ id: session.model.id }) : model,
+        {
+          capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+          cost: [
+            {
+              input: Money.USDPerMillionTokens.make(1),
+              output: Money.USDPerMillionTokens.make(2),
+              cache: { read: Money.USDPerMillionTokens.make(0.1), write: Money.USDPerMillionTokens.make(0.5) },
+            },
+          ],
+          limit: { context: 200_000, output: 32_000 },
+        },
+      ),
     ),
 })
 const builtins = Layer.mock(InstructionBuiltIns.Service, {
@@ -439,6 +442,53 @@ it.effect(
       expect(requests[0]?.providerOptions).toEqual({ reasoningEffort: "low" })
     }),
   { timeout: 15_000 },
+)
+
+it.effect("only Codex composer predictions carry turn metadata, scoped to a single request", () =>
+  Effect.gen(function* () {
+    requests.length = 0
+    instruction = "Initial context"
+    const { db, bus, instructions, session, instances } = yield* setup
+    yield* InstructionState.prepare(db, bus, instructions, sessionID)
+    yield* db
+      .update(SessionTable)
+      .set({ model: { providerID: "openai", id: "gpt-6.3-astra" } })
+      .where(eq(SessionTable.id, sessionID))
+      .run()
+      .pipe(Effect.orDie)
+    const hooks = yield* PluginHooks.Service
+    const sample = (composerPrediction?: SessionGenerate.PredictionTrigger) =>
+      SessionGenerate.generate({ session, prompt: "Predict the next message", composerPrediction }).pipe(
+        Effect.provideService(Instance.Service, instances),
+      )
+    const idle = yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID })
+    const before = yield* durableState(db, sessionID)
+    yield* sample("live")
+    yield* hooks.register("session", "model.request", (event) =>
+      Effect.sync(() => {
+        event.baseURL = "https://chatgpt.com/backend-api/codex/"
+        event.headers.originator = "opencode"
+      }),
+    )
+    yield* sample("catch_up")
+    yield* sample()
+    const key = "x-codex-turn-metadata"
+    const metadata = requests[1].headers?.[key]
+    expect(JSON.parse(metadata ?? "null")).toMatchObject({
+      thread_source: "composer_predictions",
+      turn_trigger: "composer_predictions",
+      prediction_source_thread_id: sessionID,
+      prediction_source_turn_id: SessionMessage.ID.fromEvent(idle.id),
+      prediction_trigger: "catch_up",
+    })
+    expect(requests[1].http?.body?.client_metadata).toEqual({ [key]: metadata })
+    expect(requests[1].headers?.originator).toBe("opencode")
+    for (const other of [requests[0], requests[2]]) {
+      expect(other.headers?.[key]).toBeUndefined()
+      expect(other.http?.body?.client_metadata).toBeUndefined()
+    }
+    expect(yield* durableState(db, sessionID)).toEqual(before)
+  }),
 )
 
 it.effect("regenerates a failed partial answer without mutating Session history", () =>

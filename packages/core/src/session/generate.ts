@@ -7,6 +7,7 @@ import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
 import { Instance } from "../instance/service.js"
 import { Plugin } from "../plugin/service.js"
+import { composerPrediction } from "../plugin/provider/codex.js"
 import type { Instructions } from "../instructions/index.js"
 import { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
@@ -26,6 +27,7 @@ export type Error =
   | FileSystem.DirectoryNotFoundError
 
 export type Result = SessionUsage.Recorded & { readonly text: string }
+export type PredictionTrigger = "live" | "catch_up"
 
 /**
  * Generates text from current Session context without mutating history.
@@ -34,6 +36,7 @@ export type Result = SessionUsage.Recorded & { readonly text: string }
 export const generate = Effect.fn("SessionGenerate.generate")(function* (input: {
   session: SessionSchema.Info
   prompt: string
+  composerPrediction?: PredictionTrigger
 }) {
   const instances = yield* Instance.Service
   const database = yield* Database.Service
@@ -70,9 +73,18 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
       providerID: model.ref.providerID,
       modelID: model.ref.id,
     })
-    const response = yield* llm.generate(prepared.request, prepared.options).pipe(ModelRetry.retry)
+    const prediction = input.composerPrediction
+      ? composerPrediction(prepared.request, {
+          trigger: input.composerPrediction,
+          sessionID: selection.session.id,
+          turnID: history.messages.findLast((message) => message.type === "idle")?.id,
+        })
+      : undefined
+    const response = yield* llm.generate(prediction ?? prepared.request, prepared.options).pipe(ModelRetry.retry)
     const usage = SessionUsage.record(response.usage, model.cost)
     yield* bus.publish(SessionEvent.UsageRecorded, { sessionID: selection.session.id, source: "generate", ...usage })
-    return { text: response.text, ...usage }
+    // A tool call is not a suggestion, even if the model also emitted text.
+    const skip = prediction && (response.toolCalls.length > 0 || response.finishReason.normalized !== "stop")
+    return { text: skip ? "" : response.text, ...usage }
   }).pipe(instances.provide(input.session))
 })
