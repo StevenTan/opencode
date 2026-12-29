@@ -27,8 +27,7 @@ const browserMethodID = Integration.MethodID.make("chatgpt-browser")
 const headlessMethodID = Integration.MethodID.make("chatgpt-headless")
 // Codex rejects gpt-5.5 and older models, including gpt-5.3-codex-spark, for ChatGPT accounts.
 const codexDisallowed = new Set(["gpt-5.6"])
-// The image models the Codex client generates and edits with on the Codex login.
-const codexImageModels = new Set(["gpt-image-2"])
+const codexImageModel = "gpt-image-2"
 
 type Pkce = {
   verifier: string
@@ -279,6 +278,15 @@ export const OpenAIPlugin = define({
           ...(typeof account === "string" ? { "chatgpt-account-id": account } : {}),
         })
       })
+      // Codex still uses this ID for generation and edits after the public API catalog retired it.
+      if (chatgpt && !item.models.has(codexImageModel)) {
+        providers.models.update(item.provider.id, codexImageModel, (model) => {
+          model.type = "image"
+          model.package = "@opencode/ai/providers/openai/images"
+          model.capabilities = { tools: false, input: ["text", "image"], output: ["image"] }
+          model.limit = { context: 0, output: 0 }
+        })
+      }
     })
     yield* ctx.model.transform((models) => {
       for (const model of models.list(Provider.ID.openai)) {
@@ -292,7 +300,7 @@ export const OpenAIPlugin = define({
           }
           const apiID = draft.modelID ?? draft.id
           if (draft.type === "image") {
-            if (codexImageModels.has(apiID)) draft.cost = []
+            if (apiID === codexImageModel) draft.cost = []
             else draft.enabled = false
             return
           }

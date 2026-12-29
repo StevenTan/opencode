@@ -247,6 +247,10 @@ describe("OpenAIPlugin", () => {
   it.effect("reloads providers on a switch only when the ChatGPT login changes", () =>
     Effect.gen(function* () {
       const catalog = yield* Provider.Service
+      const models = yield* Model.Service
+      const images = models
+        .available(["image"])
+        .pipe(Effect.map((all) => all.filter((m) => m.providerID === Provider.ID.openai)))
       const credentials = yield* Credential.Service
       yield* catalog.transform((catalog) => {
         catalog.update(Provider.ID.openai, () => {})
@@ -269,6 +273,7 @@ describe("OpenAIPlugin", () => {
       yield* credentials.activate(first.id)
       yield* drain
       expect(folds.count).toBe(before)
+      expect(yield* images).toEqual([])
 
       yield* credentials.create({
         integrationID: Integration.ID.make("openai"),
@@ -286,6 +291,18 @@ describe("OpenAIPlugin", () => {
       expect(required(yield* catalog.get(Provider.ID.openai)).headers).toMatchObject({
         "chatgpt-account-id": "acct_123",
       })
+      expect(yield* images).toMatchObject([
+        {
+          id: "gpt-image-2",
+          package: "@opencode/ai/providers/openai/images",
+          settings: { baseURL: "https://chatgpt.com/backend-api/codex" },
+          capabilities: { input: ["text", "image"], output: ["image"] },
+          cost: [],
+        },
+      ])
+      yield* credentials.activate(first.id)
+      yield* drain
+      expect(yield* images).toEqual([])
     }),
   )
 
