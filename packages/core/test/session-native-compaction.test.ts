@@ -192,13 +192,15 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
   })
   const session = yield* store.get(sessionID)
   if (!session) return yield* Effect.die("Missing fixture session")
+  const current = { text: "Current instructions" }
   const instructions = Instructions.make({
     key: Instructions.Key.make("test/native"),
     codec: Schema.toCodecJson(Schema.String),
-    read: Effect.succeed("Current instructions"),
+    read: Effect.sync(() => current.text),
     render: { initial: String, changed: (_previous, value) => value, removed: () => "removed" },
   })
-  yield* InstructionState.prepare(db, bus, instructions, sessionID)
+  const prepare = InstructionState.prepare(db, bus, instructions, sessionID)
+  yield* prepare
   yield* hooks.register("session", "model.request", (event) =>
     Effect.sync(() => {
       event.headers["x-test-hook"] = event.kind
@@ -249,6 +251,8 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
   })
   return {
     compact,
+    current,
+    prepare,
     // An automatic compaction that skips the "is it due" check, which a context this small never passes.
     overflow: Effect.gen(function* () {
       return yield* compaction.compact({ reason: "overflow", context: yield* load })
@@ -371,12 +375,17 @@ for (const endpoint of [false, true]) {
                   await request.json(),
                 )
                 expect(body.sessionID).toBe(fixture.sessionID)
-                return Response.json({ summary: body.summary.replace("123.output.txt", "5/123.output.txt") })
+                return Response.json({
+                  summary: body.summary.replace("123.output.txt", "5/123.output.txt"),
+                  counts: { summary: 42, user: 0, assistant: 0, tool: 0, total: 60 },
+                })
               }
               if (path !== "/compaction-history") return new Response(null, { status: 404 })
               requests.push(await request.json())
               return Response.json({
                 text: `<recent-context>history ${requests.length}</recent-context>`,
+                spans: [["user", 0, 9]],
+                counts: { summary: 0, user: 2, assistant: 0, tool: 0, total: 9 },
                 prompt: "Fixture summary prompt",
               })
             },
@@ -397,6 +406,11 @@ for (const endpoint of [false, true]) {
       expect(yield* fixture.compact).toEqual({ status: "completed" })
       const checkpoint = yield* fixture.checkpoint
       expect(checkpoint.summary).toBe(summaryText(1) + "\n5/123.output.txt")
+      expect(checkpoint.metadata?.openchamberHistorySpans).toEqual([["user", 0, 9]])
+      expect(checkpoint.metadata?.openchamberHistoryO200k).toMatchObject({ total: 9, user: 2 })
+      expect(checkpoint.metadata?.openchamberSummaryO200k).toMatchObject({ total: 60, summary: 42 })
+      expect(JSON.stringify(toLLMMessages([checkpoint], fixture.model.ref))).not.toContain("O200k")
+      expect(JSON.stringify(toLLMMessages([checkpoint], fixture.model.ref))).not.toContain("openchamberHistorySpans")
       expect(yield* fixture.store.get(fixture.sessionID)).toMatchObject({ tokens: { input: 50, output: 10 } })
       expect(fixture.summaries[0]?.tool_choice).toBe("none")
       expect(JSON.stringify(fixture.summaries[0])).toContain("First real user request")
@@ -424,6 +438,8 @@ for (const endpoint of [false, true]) {
         cost: Money.USD.zero,
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
       })
+      fixture.current.text = "Updated instructions"
+      yield* fixture.prepare
       yield* fixture.prompt("Unanswered question")
       expect(yield* fixture.overflow).toEqual({ status: "completed" })
       const next = yield* fixture.checkpoint
@@ -435,6 +451,8 @@ for (const endpoint of [false, true]) {
         expect(JSON.stringify(request)).not.toContain("Unanswered question")
       }
       const replay = JSON.stringify(toLLMMessages([next], fixture.model.ref))
+      expect(Instructions.join((yield* fixture.load).initial)).toBe("Updated instructions")
+      expect(replay).not.toContain("Updated instructions")
       expect(replay).not.toContain("Structured history 1")
       expect(replay.match(/Structured history 2/g)).toHaveLength(1)
       expect(replay.match(/Unanswered question/g)).toHaveLength(1)
@@ -458,6 +476,7 @@ for (const endpoint of [false, true]) {
       const third = yield* fixture.checkpoint
       expect(fixture.summaries).toHaveLength(3)
       expect(third.summary).toBe("")
+      expect(third.metadata?.openchamberHistorySpans).toEqual([["user", 0, 9]])
       expect(toLLMMessages([third], fixture.model.ref)).toEqual([...decode(third)])
       expect(JSON.stringify(third.native.messages)).toContain("encrypted_3")
       expect(JSON.stringify(third.native.messages)).toContain("history 3")

@@ -548,6 +548,13 @@ export const layer = Layer.effect(
       return { ...result, metadata: { keepID, ...result.metadata } }
     })
 
+    const counts = Schema.optional(Schema.Struct({
+      summary: Schema.Number,
+      user: Schema.Number,
+      assistant: Schema.Number,
+      tool: Schema.Number,
+      total: Schema.Number,
+    }))
     const openChamberHistory = Effect.fnUntraced(function* (
       context: SessionContext.Loaded,
       messages: ReadonlyArray<SessionMessage.Info>,
@@ -577,9 +584,19 @@ export const layer = Layer.effect(
           })
           if (!response.ok) throw new Error(`HTTP ${response.status}`)
           const result = Schema.decodeUnknownSync(
-            Schema.Struct({ text: Schema.String, prompt: Schema.optional(Schema.String) }),
+            Schema.Struct({
+              text: Schema.String,
+              prompt: Schema.optional(Schema.String),
+              spans: Schema.optional(Schema.Array(Schema.Tuple([Schema.String, Schema.Number, Schema.Number]))),
+              counts,
+            }),
           )(await response.json())
-          return { recent: result.text ? Message.user(result.text) : undefined, prompt: result.prompt?.trim() }
+          return {
+            recent: result.text ? Message.user(result.text) : undefined,
+            prompt: result.prompt?.trim(),
+            spans: result.spans,
+            counts: result.counts,
+          }
         },
         catch: (cause): Failure => ({
           error: {
@@ -620,7 +637,11 @@ export const layer = Layer.effect(
         managed && trigger.reason !== "manual" ? context.messages.findLastIndex((m) => m.type === "assistant") : -1
       const split = last >= 0 ? last + 1 : context.messages.length
       const covered = context.messages.slice(0, split)
-      const pending = toLLMMessages(context.messages.slice(split), context.model.ref)
+      // Completing the checkpoint already folds instruction updates into the next request's baseline.
+      const pending = toLLMMessages(
+        context.messages.slice(split).filter((m) => m.type !== "system" || m.metadata?.notice !== "instructions"),
+        context.model.ref,
+      )
       const prepared = yield* prepare(context, covered, budget, "session")
       // The managed window replaces retained user copies. Keep it outside the request and its retry loop.
       const history =
@@ -631,6 +652,12 @@ export const layer = Layer.effect(
         spend(context.session.id, usage && SessionUsage.record(usage, context.model.cost)).pipe(
           Effect.as<Result>({
             text: "",
+            ...(recent && history?.spans && {
+              metadata: {
+                openchamberHistorySpans: history.spans,
+                ...(history.counts && { openchamberHistoryO200k: history.counts }),
+              },
+            }),
             // Plain JSON, not the schema encoder: provider metadata can hold undefined entries, which it rejects.
             native: { messages: JSON.parse(JSON.stringify([...window, ...pending])) },
           }),
@@ -688,8 +715,9 @@ export const layer = Layer.effect(
               error: { type: "compaction.failed", message: "Incomplete OpenChamber summary" },
             })
           }
-          if (!url || !token || !/\d\.(?:input\.json|output\.txt)\b/.test(text)) return { text }
-          return yield* Effect.tryPromise({
+          const references = /\d\.(?:input\.json|output\.txt)\b/.test(text)
+          if (!url || !token || (!references && !history?.counts)) return { text }
+          const checked = Effect.tryPromise({
             try: async (signal) => {
               const response = await fetch(url + "/compaction-summary", {
                 method: "POST",
@@ -698,13 +726,18 @@ export const layer = Layer.effect(
                 signal,
               })
               if (!response.ok) throw new Error("HTTP " + response.status)
-              const result = Schema.decodeUnknownSync(Schema.Struct({ summary: Schema.String }))(await response.json())
-              return { text: result.summary }
+              const result = Schema.decodeUnknownSync(Schema.Struct({ summary: Schema.String, counts }))(await response.json())
+              return {
+                text: result.summary,
+                ...(result.counts && { metadata: { openchamberSummaryO200k: result.counts } }),
+              }
             },
             catch: (cause): Failure => ({
               error: { type: "compaction.failed", message: "Could not check archive references: " + String(cause) },
             }),
           })
+          // A count-only request must never discard a usable summary.
+          return yield* (references ? checked : Effect.orElseSucceed(checked, () => ({ text })))
         })
       const [checkpoint, summary] = yield* Effect.all(
         [native, Effect.result(deliver(trigger, prepared, budget - Token.estimate(prompt), summarize))],
@@ -717,7 +750,11 @@ export const layer = Layer.effect(
         })
         return checkpoint
       }
-      return { ...checkpoint, text: summary.success.text, metadata: { openchamberSummary: true } }
+      return {
+        ...checkpoint,
+        text: summary.success.text,
+        metadata: { ...checkpoint.metadata, ...summary.success.metadata, openchamberSummary: true },
+      }
     })
 
     /**
