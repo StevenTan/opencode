@@ -33,7 +33,7 @@ const decode = (checkpoint: { readonly native: { readonly messages: unknown } })
   Schema.decodeUnknownSync(SessionHistory.NativeWindow)(checkpoint.native.messages)
 
 const summaryText = (n: number) =>
-  Array.from({ length: 7 }, (_, i) => `## ${i + 1}. 章节\n- ${i === 0 ? `Structured history ${n}` : "无"}`).join("\n")
+  Array.from({ length: 8 }, (_, i) => `## ${i + 1}. 章节\n- ${i === 0 ? `Structured history ${n}` : "无"}`).join("\n")
 
 const it = testEffect(
   AppNodeBuilder.build(

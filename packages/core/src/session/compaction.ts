@@ -710,7 +710,7 @@ export const layer = Layer.effect(
           const text = reply.text.trim()
           // Refusals can also arrive as ordinary text with a stop finish reason.
           const sections = Array.from(text.matchAll(/^## (\d+)\. .+$/gm), (match) => match[1])
-          if (reply.finishReason.normalized !== "stop" || sections.join(",") !== "1,2,3,4,5,6,7") {
+          if (reply.finishReason.normalized !== "stop" || sections.join(",") !== "1,2,3,4,5,6,7,8") {
             return yield* Effect.fail<Failure>({
               error: { type: "compaction.failed", message: "Incomplete OpenChamber summary" },
             })
